@@ -1,0 +1,10 @@
+.esphome/
+__pycache__/
+*.pyc
+*.log
+.venv*/
+tests/e2e/out/
+
+/build/
+/.testwork/
+secrets.yaml

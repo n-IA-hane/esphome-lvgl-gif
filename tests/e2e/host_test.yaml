@@ -1,0 +1,166 @@
+# End-to-end test on a PC. Driven and checked by tests/test_host.py.
+substitutions:
+  out_dir: /tmp
+
+esphome:
+  name: lvgl-gif-test
+  includes:
+    - snap.h
+  build_flags:
+    - -DLV_USE_SNAPSHOT=1
+  on_boot:
+    priority: -100
+    then:
+      - delay: 1500ms
+      - lambda: |-
+          ESP_LOGI("check", "step=started loop=%u loop_playing=%d hidden=%u once=%u once_playing=%d",
+                   id(p_loop)->get_frame(), id(p_loop)->is_playing(), id(p_hidden)->get_frame(),
+                   id(p_once)->get_frame(), id(p_once)->is_playing());
+      # pause freezes on the current frame; what LVGL draws is that frame
+      - lvgl.gif_player.pause: p_loop
+      - lambda: |-
+          ESP_LOGI("check", "step=paused loop=%u loop_playing=%d", id(p_loop)->get_frame(), id(p_loop)->is_playing());
+      - delay: 300ms
+      - lambda: |-
+          ESP_LOGI("check", "step=still_paused loop=%u snap=%d", id(p_loop)->get_frame(),
+                   snap(id(p_loop)->obj, "${out_dir}/paused.raw"));
+      # play continues
+      - lvgl.gif_player.play: p_loop
+      - delay: 100ms
+      - lambda: |-
+          ESP_LOGI("check", "step=resumed loop=%u loop_playing=%d", id(p_loop)->get_frame(), id(p_loop)->is_playing());
+      # stop goes back to the first frame
+      - lvgl.gif_player.stop: p_loop
+      - lambda: |-
+          ESP_LOGI("check", "step=stopped loop=%u loop_playing=%d snap=%d", id(p_loop)->get_frame(),
+                   id(p_loop)->is_playing(), snap(id(p_loop)->obj, "${out_dir}/stopped.raw"));
+      # a quarter of the speed: 60 ms frames become 240 ms
+      - lvgl.gif_player.update:
+          id: p_loop
+          speed: 0.25
+      - lvgl.gif_player.play: p_loop
+      - delay: 330ms
+      - lambda: |-
+          ESP_LOGI("check", "step=slow loop=%u speed=%.2f", id(p_loop)->get_frame(), id(p_loop)->get_speed());
+      # another animation, another size, played there and back
+      - lvgl.gif_player.update:
+          id: p_loop
+          src: ball_small
+          mode: ping_pong
+          speed: 8.0
+      - lambda: g_max_entry = 0;
+      - delay: 700ms
+      - lambda: |-
+          lv_obj_update_layout(id(p_loop)->obj);
+          ESP_LOGI("check", "step=switched width=%d max_entry=%u", (int) lv_obj_get_width(id(p_loop)->obj), g_max_entry);
+      # play once: stops on the last frame and reports it
+      - lvgl.gif_player.play: p_once
+      - delay: 400ms
+      - lambda: |-
+          ESP_LOGI("check", "step=once_done once=%u once_playing=%d snap=%d", id(p_once)->get_frame(),
+                   id(p_once)->is_playing(), snap(id(p_once)->obj, "${out_dir}/once.raw"));
+      # playing a finished animation starts it again
+      - lvgl.gif_player.play: p_once
+      - delay: 400ms
+      - lambda: |-
+          ESP_LOGI("check", "step=once_again once=%u once_playing=%d", id(p_once)->get_frame(), id(p_once)->is_playing());
+      # the ping-pong with two cycles has finished by now and rests on its first frame
+      - lambda: |-
+          ESP_LOGI("check", "step=pp_done pp=%u pp_playing=%d snap=%d", id(p_pp)->get_frame(), id(p_pp)->is_playing(),
+                   snap(id(p_pp)->obj, "${out_dir}/pp.raw"));
+      # a hidden player does not advance until its page is shown
+      - lambda: |-
+          ESP_LOGI("check", "step=hidden hidden=%u", id(p_hidden)->get_frame());
+      - lvgl.page.show: page_b
+      - delay: 500ms
+      - lambda: |-
+          ESP_LOGI("check", "step=shown hidden=%u", id(p_hidden)->get_frame());
+          id(p_hidden)->pause();
+          id(p_hidden)->set_speed(2.0f);
+          ESP_LOGI("check", "step=lambda speed=%.2f playing=%d", id(p_hidden)->get_speed(), id(p_hidden)->is_playing());
+          ESP_LOGI("check", "step=finished");
+
+host:
+
+logger:
+  level: DEBUG
+
+external_components:
+  - source:
+      type: local
+      path: ../../components
+
+interval:
+  - interval: 10ms
+    then:
+      - lambda: |-
+          if (id(p_loop)->get_frame() > g_max_entry)
+            g_max_entry = id(p_loop)->get_frame();
+
+display:
+  - platform: sdl
+    id: test_display
+    auto_clear_enabled: false
+    update_interval: never
+    dimensions:
+      width: 360
+      height: 240
+
+lvgl_gif:
+  - id: ball
+    file: ../../examples/demo.gif
+  - id: ball_small
+    file: ../../examples/demo.gif
+    resize: 80x80
+    tolerance: 8
+  - id: stills
+    frames:
+      - still_0.png
+      - still_1.png
+      - still_2.png
+    frame_duration: 40ms
+
+lvgl:
+  displays:
+    - test_display
+  pages:
+    - id: page_a
+      bg_color: 0x000000
+      widgets:
+        - gif_player:
+            id: p_loop
+            src: ball
+            x: 0
+            y: 0
+            speed: 4.0
+        - gif_player:
+            id: p_pp
+            src: ball_small
+            x: 170
+            y: 0
+            mode: ping_pong
+            speed: 6.0
+            repeat_count: 2
+            on_ready:
+              - logger.log:
+                  tag: check
+                  level: INFO
+                  format: "step=ready who=pp"
+        - gif_player:
+            id: p_once
+            src: stills
+            x: 170
+            y: 100
+            mode: once
+            auto_start: false
+            on_ready:
+              - logger.log:
+                  tag: check
+                  level: INFO
+                  format: "step=ready who=once"
+    - id: page_b
+      widgets:
+        - gif_player:
+            id: p_hidden
+            src: ball
+            speed: 4.0

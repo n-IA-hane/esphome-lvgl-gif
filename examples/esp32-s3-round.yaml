@@ -1,0 +1,63 @@
+# ESP32-S3 with a round 240x240 GC9A01A display and PSRAM.
+# Change the pins to match your board.
+esphome:
+  name: lvgl-gif-s3
+
+esp32:
+  board: esp32-s3-devkitc-1
+  flash_size: 16MB
+  framework:
+    type: esp-idf
+
+psram:
+  mode: octal
+  speed: 80MHz
+
+logger:
+
+external_components:
+  - source: github://n-IA-hane/esphome-lvgl-gif@dev
+    components: [lvgl_gif]
+
+spi:
+  clk_pin: 4
+  mosi_pin: 2
+
+display:
+  - platform: mipi_spi
+    id: round_display
+    model: GC9A01A
+    invert_colors: true
+    data_rate: 40MHz
+    cs_pin: 5
+    dc_pin: 47
+    reset_pin: 38
+    auto_clear_enabled: false
+    update_interval: never
+    dimensions:
+      width: 240
+      height: 240
+
+lvgl_gif:
+  - id: demo_gif
+    file: demo.gif
+    resize: 240x240
+
+lvgl:
+  displays:
+    - round_display
+  pages:
+    - id: main_page
+      bg_color: 0x000000
+      widgets:
+        - gif_player:
+            id: demo
+            src: demo_gif
+            align: CENTER
+            mode: ping_pong
+            # Rest two seconds at the far end before walking back.
+            end_delay: 2s
+            on_click:
+              - lvgl.gif_player.update:
+                  id: demo
+                  speed: 2.0
