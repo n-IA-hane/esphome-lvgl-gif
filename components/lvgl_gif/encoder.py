@@ -62,13 +62,56 @@ def _flatten(image: Image.Image, background: tuple[int, int, int]) -> Image.Imag
     return base.convert("RGB")
 
 
+def _resample(
+    frames: list[Image.Image], delays: list[int], fps: int
+) -> tuple[list[Image.Image], list[int]]:
+    """Keep the original duration and never synthesize extra frames."""
+    duration = sum(delays)
+    count = max(1, (duration * fps + 500) // 1000)
+    if count >= len(frames):
+        return frames, delays
+
+    # Round each boundary independently to avoid accumulating timing error.
+    # Keep frame zero, then use the image visible at each interval's midpoint.
+    selected = []
+    holds = []
+    source = 0
+    source_end = delays[0]
+    previous = -1
+    start = 0
+    for i in range(1, count + 1):
+        end = (i * duration + count // 2) // count
+        at = 0 if i == 1 else (start + end) // 2
+        while source_end <= at:
+            source += 1
+            source_end += delays[source]
+        if source == previous:
+            # A long still spans several samples but needs just one table entry.
+            holds[-1] += end - start
+            if holds[-1] > 0xFFFF:
+                # LGIF stores each delay in 16 bits. Keep the original timing
+                # rather than truncating an unusually long hold or duplicating it.
+                return frames, delays
+        else:
+            selected.append(frames[source])
+            holds.append(end - start)
+            previous = source
+        start = end
+    return selected, holds
+
+
 def load_frames(
     paths: list[str],
     size: tuple[int, int] | None,
     background: tuple[int, int, int],
     frame_duration_ms: int | None,
+    fps: int | None = None,
 ) -> tuple[list[Image.Image], list[int]]:
-    """Return fully composed RGB frames and their delays in milliseconds."""
+    """Return composed RGB frames, optionally sampled at a lower frame rate."""
+    if fps is not None and (
+        isinstance(fps, bool) or not isinstance(fps, int) or not 1 <= fps <= 60
+    ):
+        raise ValueError("fps must be an integer from 1 to 60")
     frames: list[Image.Image] = []
     delays: list[int] = []
     for path in paths:
@@ -91,6 +134,8 @@ def load_frames(
     first = frames[0].size
     if any(frame.size != first for frame in frames):
         raise ValueError("all frames must have the same size; set resize")
+    if fps is not None:
+        return _resample(frames, delays, fps)
     return frames, delays
 
 
@@ -163,6 +208,39 @@ def _differs(a: Image.Image, b: Image.Image, tolerance: int) -> Image.Image:
     return worst.point([255 if value > tolerance else 0 for value in range(256)])
 
 
+def _shade_mask(a: Image.Image, b: Image.Image, tolerance: int) -> Image.Image:
+    """Limit residual light on darkening pixels without amplifying dark noise."""
+    red, green, blue = a.split()
+    peak = ImageChops.lighter(red, ImageChops.lighter(green, blue))
+    threshold = peak.point([
+        min(tolerance, 0 if i == 0 else 8 if i <= 16 else 12 if i <= 24 else 255)
+        for i in range(256)
+    ])
+    # The channel excess already on screen is what creates a bright trail.
+    # A true black target always clears every channel. For brightening pixels
+    # keep the user's normal tolerance, avoiding repeated near-black flicker.
+    red, green, blue = ImageChops.subtract(b, a).split()
+    excess = ImageChops.lighter(red, ImageChops.lighter(green, blue))
+    clean = ImageChops.subtract(excess, threshold).point([0] + [255] * 255)
+    return ImageChops.lighter(clean, _differs(a, b, tolerance))
+
+
+def _pin_black(picture: Image.Image, indexed: Image.Image) -> None:
+    """Map true black to one exact palette entry, even with dithering."""
+    red, green, blue = picture.split()
+    black = ImageChops.lighter(red, ImageChops.lighter(green, blue)).point([255] + [0] * 255)
+    box = black.getbbox()
+    if box is None:
+        return
+    palette = indexed.getpalette()
+    used = [i for i, count in enumerate(indexed.histogram()) if count]
+    index = min(used, key=lambda i: sum(v * v for v in palette[i * 3 : i * 3 + 3]))
+    indexed.paste(index, mask=black)
+    start = index * 3
+    palette[start : start + 3] = [0, 0, 0]
+    indexed.putpalette(palette)
+
+
 def _frame_blob(
     indexed: Image.Image,
     box: tuple[int, int, int, int],
@@ -190,10 +268,12 @@ def _frame_blob(
 
 
 def _encode_key(
-    picture: Image.Image, colors: int, dither: bool
+    picture: Image.Image, colors: int, dither: bool, dark_cleanup: bool = False
 ) -> tuple[bytes, Image.Image]:
     """Encode the whole picture. Returns the frame and what the panel then shows."""
     indexed = _quantize(picture, colors, dither)
+    if dark_cleanup:
+        _pin_black(picture, indexed)
     count = max(indexed.getextrema()[1] + 1, 2)
     blob = _frame_blob(indexed, (0, 0) + picture.size, FLAG_KEY, 0, count)
     return blob, _to_display_colors(indexed.convert("RGB"))
@@ -206,6 +286,7 @@ def _encode_delta(
     colors: int,
     dither: bool,
     tolerance: int,
+    dark_cleanup: bool = False,
 ) -> tuple[bytes, Image.Image]:
     """Encode only what has to be redrawn to turn `shown` into `picture`.
 
@@ -214,8 +295,9 @@ def _encode_delta(
     `tolerance` of what it should be. Either way the error on screen never
     exceeds the larger of the tolerance and the palette rounding.
     """
+    compare = _shade_mask if dark_cleanup else _differs
     redraw = ImageChops.darker(
-        _differs(picture, previous, 0), _differs(picture, shown, tolerance)
+        _differs(picture, previous, 0), compare(picture, shown, tolerance)
     )
     box = redraw.getbbox()
     if box is None:
@@ -226,7 +308,10 @@ def _encode_delta(
     # paint them with a color that is needed anyway: the first changed pixel's.
     first = mask.crop((0, 0, mask.width, 1)).tobytes().index(255)
     filler = Image.new("RGB", crop.size, crop.getpixel((first, 0)))
-    indexed = _quantize(Image.composite(crop, filler, mask), min(colors, 255), dither)
+    selected = Image.composite(crop, filler, mask)
+    indexed = _quantize(selected, min(colors, 255), dither)
+    if dark_cleanup:
+        _pin_black(selected, indexed)
     after = shown.copy()
     after.paste(_to_display_colors(indexed.convert("RGB")), box[:2], mask)
     transparent = indexed.getextrema()[1] + 1
@@ -246,22 +331,24 @@ def encode(
     dither: bool = False,
     ping_pong: bool = False,
     tolerance: int = 0,
+    dark_cleanup: bool = False,
 ) -> Animation:
     """Convert display-color frames (see load_frames) into a play stream."""
     width, height = frames[0].size
     count = len(frames)
+    dark_cleanup = dark_cleanup and count > 1
     keys: dict[int, tuple[bytes, Image.Image]] = {}
 
     def key(index: int) -> tuple[bytes, Image.Image]:
         if index not in keys:
-            keys[index] = _encode_key(frames[index], colors, dither)
+            keys[index] = _encode_key(frames[index], colors, dither, dark_cleanup)
         return keys[index]
 
     def pick(index: int, previous: int, shown: Image.Image, key_worth: int):
         """Cheapest way to show frame `index` right after frame `previous`."""
         as_key = key(index)
         as_delta = _encode_delta(
-            frames[index], frames[previous], shown, colors, dither, tolerance
+            frames[index], frames[previous], shown, colors, dither, tolerance, dark_cleanup
         )
         return as_key if len(as_key[0]) <= len(as_delta[0]) * key_worth else as_delta
 

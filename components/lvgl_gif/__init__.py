@@ -58,8 +58,10 @@ CODEOWNERS = ["@n-IA-hane"]
 DEPENDENCIES = ["lvgl"]
 MULTI_CONF = True
 
+CONF_DARK_CLEANUP = "dark_cleanup"
 CONF_DITHER = "dither"
 CONF_END_DELAY = "end_delay"
+CONF_FPS = "fps"
 CONF_FRAME_DURATION = "frame_duration"
 CONF_FRAMES = "frames"
 CONF_GIF_PLAYER = "gif_player"
@@ -103,6 +105,12 @@ def _check_source(config):
     return config
 
 
+def _fps(value):
+    if isinstance(value, bool):
+        raise cv.Invalid("fps must be an integer from 1 to 60")
+    return cv.int_range(min=1, max=60)(value)
+
+
 CONFIG_SCHEMA = cv.All(
     cv.Schema(
         {
@@ -114,9 +122,12 @@ CONFIG_SCHEMA = cv.All(
                 cv.ensure_list(_source_file), cv.Length(min=1)
             ),
             cv.Optional(CONF_FRAME_DURATION): cv.positive_time_period_milliseconds,
+            # Downsample in source time after applying any frame_duration override.
+            cv.Optional(CONF_FPS): _fps,
             cv.Optional(CONF_RESIZE): cv.dimensions,
             cv.Optional(CONF_COLORS, default=256): cv.int_range(min=2, max=256),
             cv.Optional(CONF_DITHER, default=False): cv.boolean,
+            cv.Optional(CONF_DARK_CLEANUP, default=False): cv.boolean,
             # How far a pixel may be from the source (0-255 per channel) before
             # it is redrawn. 0 is exact; 8 is invisible on most pictures and
             # makes photo-like animations much smaller.
@@ -159,6 +170,7 @@ def _convert(config, ping_pong: bool) -> encoder.Animation:
     paths = [config[CONF_FILE]] if CONF_FILE in config else config[CONF_FRAMES]
     duration = config.get(CONF_FRAME_DURATION)
     duration_ms = None if duration is None else duration.total_milliseconds
+    fps = config.get(CONF_FPS)
     resize = config.get(CONF_RESIZE)
     color = config[CONF_BACKGROUND_COLOR]
     background = ((color >> 16) & 0xFF, (color >> 8) & 0xFF, color & 0xFF)
@@ -172,6 +184,10 @@ def _convert(config, ping_pong: bool) -> encoder.Animation:
         background,
         duration_ms,
     )
+    if config[CONF_DARK_CLEANUP]:
+        options += ("dark-cleanup-v2",)
+    if fps is not None:
+        options += ("fps-v1", fps)
     # Converting takes a few seconds for a large animation; the result only
     # depends on the source bytes and these options, so it is kept between builds.
     digest = hashlib.sha256(repr(options).encode())
@@ -184,7 +200,7 @@ def _convert(config, ping_pong: bool) -> encoder.Animation:
             return cached
     try:
         frames, delays = encoder.load_frames(
-            [str(path) for path in paths], resize, background, duration_ms
+            [str(path) for path in paths], resize, background, duration_ms, fps=fps
         )
         animation = encoder.encode(
             frames,
@@ -193,6 +209,7 @@ def _convert(config, ping_pong: bool) -> encoder.Animation:
             config[CONF_DITHER],
             ping_pong,
             config[CONF_TOLERANCE],
+            dark_cleanup=config[CONF_DARK_CLEANUP],
         )
     except (OSError, ValueError) as err:
         raise cv.Invalid(f"Could not convert animation '{config[CONF_ID]}': {err}")
