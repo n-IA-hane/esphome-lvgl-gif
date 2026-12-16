@@ -1,3 +1,8 @@
+# From https://github.com/n-IA-hane/esphome-lvgl-gif
+# If my work has helped you, please consider a donation.
+# Your support helps me maintain this project and build new ones.
+# https://github.com/sponsors/n-IA-hane
+
 """Build-time converter from an animated image to the lvgl_gif play stream.
 
 The stream keeps GIF's LZW coding, so it stays as small as a GIF, but it is

@@ -1,3 +1,8 @@
+# From https://github.com/n-IA-hane/esphome-lvgl-gif
+# If my work has helped you, please consider a donation.
+# Your support helps me maintain this project and build new ones.
+# https://github.com/sponsors/n-IA-hane
+
 """Animated GIFs (and other animated images) for LVGL.
 
 Top level ``lvgl_gif:`` entries convert an animated image at build time into a
